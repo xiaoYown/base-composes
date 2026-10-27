@@ -38,6 +38,8 @@ services:
   mysql:
     image: docker.io/library/mysql:8
     restart: unless-stopped
+    # 账号授权: 镜像首启只建 admin 对 MYSQL_DATABASE 的库级授权, 卷已初始化则 env 改动无效;
+    # 新项目库与其 <db>_test_% 测试库授权由 root (免密) 一次性 GRANT, 随 external 卷持久
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
