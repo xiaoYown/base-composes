@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# work 组中间件: 多选服务再执行 compose 动作 (零依赖, macOS bash 3.2 兼容)
+# base 组中间件: 多选服务再执行 compose 动作 (零依赖, macOS bash 3.2 兼容)
 # 用法: ./mw.sh [up|stop|restart]    默认 up (即 up -d)
-#   up       启动勾选服务; external 卷 compose 只用不建, 缺失时确认后预建空卷 (全新初始化)
+#   up       启动勾选服务; 数据卷非 external, 缺卷由 compose 自动建空卷 (首启按 .env 初始化)
 #   stop     停止勾选服务: Enter=仅停容器保留 (compose stop); y=卸载存储 (停+删容器+删数据卷)
-#            数据卷是 external, compose down -v 删不掉, 由本脚本解析 compose.yaml 代删
+#            用 stop+rm 而非 down -v, 数据卷由本脚本解析 compose.yaml 定位后代删, 只动勾选服务的卷
 #   restart  重启勾选服务 (只对 running 容器生效, compose 语义)
 # 按键: ↑/↓ 移动 | 空格 勾选 | a 全选/清空 | Enter 执行 | q 取消
 # 说明: 勾选会连带依赖 (compose depends_on 语义; 本分组各服务相互独立无依赖)
@@ -20,18 +20,20 @@ esac
 
 # ---- compose.yaml 解析 (awk 零依赖, 卷结构增删无需改脚本) ----
 
-# 顶层 volumes 声明: 输出 "卷key 声明名 ext|int" (external 用声明名; 其余实际名为 <项目名>_key)
+# 顶层 volumes 声明: 输出 "卷key 声明名" 两列 (声明名缺省时实际卷名为 <项目名>_<卷key>)
 volume_decls() {
   awk '
-    function emit() { if (key != "") { print key, name, (ext ? "ext" : "int"); key = "" } }
+    function emit() { if (key != "") { print key, name; key = "" } }
     /^volumes:/ { invol = 1; next }
     invol && /^[^ ]/ { invol = 0; emit(); next }
-    invol && /^  [-A-Za-z0-9_.]+: *$/ { emit(); key = $0; gsub(/[ :]/, "", key); name = ""; ext = 0; next }
+    invol && /^  [-A-Za-z0-9_.]+: *$/ { emit(); key = $0; gsub(/[ :]/, "", key); name = ""; next }
     invol && /^    name:/ { name = $2; gsub(/"/, "", name) }
-    invol && /^    external:/ { ext = ($0 ~ /true/) }
     END { emit() }
   ' compose.yaml
 }
+
+# compose 项目名 (顶层 name:)
+project_name() { awk '/^name:/ { print $2; exit }' compose.yaml; }
 
 # 服务 volumes 列表引用的卷 key (一行一个; bind mount 不在顶层声明里, 天然被过滤)
 service_volume_keys() {  # $1 = 服务名
@@ -48,9 +50,10 @@ service_volume_keys() {  # $1 = 服务名
   ' compose.yaml
 }
 
-# 勾选服务引用的全部数据卷 → "实际卷名 ext|int" 一行一条 (去重; external 用声明名, 其余 <项目名>_key)
+# 勾选服务引用的全部数据卷 → "实际卷名" 一行一条 (去重; 有声明名用声明名, 否则 <项目名>_<卷key>)
 chosen_volumes() {
-  local keys=() k s x hit vk vn ve real
+  local keys=() k s x hit vk vn proj
+  proj=$(project_name)
   for s in "${chosen[@]}"; do
     while IFS= read -r k; do
       [ -n "$k" ] || continue
@@ -60,42 +63,28 @@ chosen_volumes() {
     done < <(service_volume_keys "$s")
   done
   [ "${#keys[@]}" -gt 0 ] || return 0
-  while read -r vk vn ve; do
+  while read -r vk vn; do
     [ -n "$vk" ] || continue
     for k in ${keys[@]+"${keys[@]}"}; do
       [ "$k" = "$vk" ] || continue
-      real=$vn; [ "$ve" = ext ] || real="work_${vk}"
-      echo "$real $ve"
+      [ -n "$vn" ] || vn="${proj}_${vk}"
+      echo "$vn"
     done
   done < <(volume_decls)
 }
 
-# ---- up: external 卷 compose 只用不建, 缺失时确认后预建空卷, 否则 up 直接报卷不存在 ----
+# ---- up: 数据卷非 external, 缺卷由 compose 自动建空卷 (首启按 .env 初始化) ----
 up_chosen() {
-  local missing=() v kind ans
-  while read -r v kind; do
-    [ -n "$v" ] || continue
-    [ "$kind" = ext ] || continue
-    podman volume exists "$v" 2>/dev/null || missing+=("$v")
-  done < <(chosen_volumes)
-  if [ "${#missing[@]}" -gt 0 ]; then
-    printf 'external 数据卷缺失: %s\n' "${missing[*]}"
-    read -r -p "建空卷全新初始化? [Y/n] (external 卷设计用于继承旧数据; 若本想先迁数据请 n 退出) " ans
-    case "$ans" in n|N) echo "已取消"; exit 1 ;; esac
-    for v in "${missing[@]}"; do
-      podman volume create "$v" >/dev/null && echo "已建空卷: $v (服务按 .env 首次初始化)"
-    done
-  fi
   echo ">> $COMPOSE up -d ${chosen[*]}"
   exec $COMPOSE up -d "${chosen[@]}"
 }
 
 # ---- stop: 停止勾选服务, 可选卸载存储 ----
 stop_chosen() {
-  local vnames=() v kind podman_vols ans
+  local vnames=() v podman_vols ans
   podman_vols=$(podman volume ls --format '{{.Name}}' 2>/dev/null)
   # 勾选服务的卷里只保留 podman 中实际存在的
-  while read -r v kind; do
+  while read -r v; do
     [ -n "$v" ] || continue
     printf '%s\n' "$podman_vols" | grep -qx "$v" && vnames+=("$v")
   done < <(chosen_volumes)
@@ -151,7 +140,7 @@ render() {
   done
 }
 
-printf '\033[1mwork 中间件\033[0m — 空格勾选 · a 全选/清空 · Enter 执行 %s · q 取消\n' "$action"
+printf '\033[1mbase 中间件\033[0m — 空格勾选 · a 全选/清空 · Enter 执行 %s · q 取消\n' "$action"
 render
 while :; do
   IFS= read -rsn1 key || exit 130
